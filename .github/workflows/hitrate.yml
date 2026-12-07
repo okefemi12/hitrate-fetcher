@@ -1,7 +1,5 @@
 name: sporty-catalog
 on:
-  schedule:
-    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -11,7 +9,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - name: Fetch and push catalog and prices
         env:
@@ -19,7 +17,7 @@ jobs:
           APPS: https://hitrate-1.onrender.com https://hitrate-production.up.railway.app
         run: |
           pip install requests
-          python - <<'PY'
+          python -u - <<'PY'
           import os, time, requests
 
           H = {
@@ -32,33 +30,35 @@ jobs:
           SPORTS = {"sr:sport:2": "219,225,223", "sr:sport:1": "1,18,10,29,219"}
           APPS = os.environ["APPS"].split()
           TOKEN = {"X-Ingest-Token": os.environ["INGEST_TOKEN"]}
-          GAP = 15          # seconds between SportyBet requests
-          BACKOFF = 70      # wait after a rate limit
-          MAX_EVENTS = 30   # games to fetch full prices for
+          GAP = 30          # seconds between SportyBet requests
+          BACKOFF = 120     # wait after a rate limit
+          TRIES = 3         # attempts per request
+          MAX_EVENTS = 20   # games to fetch full prices for
+          BATCH = 4         # post prices to the apps every N games
           failed = False
           last_call = 0.0
 
           def fetch(url):
               global last_call
-              for attempt in range(2):
+              for attempt in range(TRIES):
                   wait = GAP - (time.time() - last_call)
                   if wait > 0:
                       time.sleep(wait)
-                  r = requests.get(url, headers=H, timeout=40)
+                  r = requests.get(url, headers=H, timeout=60)
                   last_call = time.time()
                   limited = "19411" in r.text[:200] or "Rate limit" in r.text[:200]
                   print("  status", r.status_code, "len", len(r.text), "limited" if limited else "")
                   if r.status_code == 200 and not limited and len(r.text) > 500:
                       return r.json()
-                  print("  BODY:", r.text[:200])
-                  if attempt == 0:
+                  print("  BODY:", r.text[:120])
+                  if attempt < TRIES - 1:
                       time.sleep(BACKOFF)
               return None
 
           # ---------- 1) catalog ----------
           for sport_id, mids in SPORTS.items():
               payloads = []
-              for page in (1, 2, 3):
+              for page in (1, 2):
                   print(sport_id, "page", page)
                   url = ("https://www.sportybet.com/api/ng/factsCenter/pcUpcomingEvents"
                          f"?sportId={sport_id}&marketId={mids}&pageSize=100&pageNum={page}")
@@ -100,6 +100,15 @@ jobs:
               return {"id": d["eventId"], "home": d.get("homeTeamName", ""), "away": d.get("awayTeamName", ""),
                       "start": d.get("estimateStartTime"), "markets": ms}
 
+          def post_prices(evs):
+              for app in APPS:
+                  try:
+                      resp = requests.post(app + "/api/v1/internal/ingest-stats/", json={"events": evs},
+                                           headers=TOKEN, timeout=90)
+                      print("ingest-stats", app, len(evs), resp.status_code, resp.text[:100])
+                  except requests.RequestException as e:
+                      print("ingest-stats error", app, e)
+
           want = []
           for app in APPS:
               try:
@@ -111,28 +120,28 @@ jobs:
               except requests.RequestException as e:
                   print("wanted error", app, e)
 
-          events = []
+          pending, total, misses = [], 0, 0
           for ev in want[:MAX_EVENTS]:
               print("event", ev.get("eventId"), ev.get("home"), "vs", ev.get("away"))
               data = fetch("https://www.sportybet.com/api/ng/factsCenter/event?eventId="
                            f"{ev['eventId']}&productId=3")
               if data is None:
-                  print("  rate limited, stopping price fetch")
-                  break
+                  misses += 1
+                  if misses >= 2:
+                      print("  rate limited twice in a row, stopping price fetch")
+                      break
+                  continue
+              misses = 0
               c = compact(data)
               if c:
-                  events.append(c)
-
-          if events:
-              for app in APPS:
-                  try:
-                      resp = requests.post(app + "/api/v1/internal/ingest-stats/", json={"events": events},
-                                           headers=TOKEN, timeout=90)
-                      print("ingest-stats", app, resp.status_code, resp.text[:120])
-                  except requests.RequestException as e:
-                      print("ingest-stats error", app, e)
-          else:
-              print("no stats prices fetched this run")
+                  pending.append(c)
+                  total += 1
+              if len(pending) >= BATCH:
+                  post_prices(pending)
+                  pending = []
+          if pending:
+              post_prices(pending)
+          print("price lists fetched this run:", total)
 
           # ---------- 3) settle ----------
           for app in APPS:
