@@ -1,0 +1,147 @@
+name: sporty-catalog
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sporty-catalog
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Fetch and push catalog and prices
+        env:
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          APPS: https://hitrate-1.onrender.com https://hitrate-production.up.railway.app
+        run: |
+          pip install requests
+          python - <<'PY'
+          import os, time, requests
+
+          H = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+              "Accept": "application/json, text/plain, */*",
+              "Clientid": "web", "Operid": "2", "Platform": "web",
+              "Origin": "https://www.sportybet.com",
+              "Referer": "https://www.sportybet.com/ng/",
+          }
+          SPORTS = {"sr:sport:2": "219,225,223", "sr:sport:1": "1,18,10,29,219"}
+          APPS = os.environ["APPS"].split()
+          TOKEN = {"X-Ingest-Token": os.environ["INGEST_TOKEN"]}
+          GAP = 15          # seconds between SportyBet requests
+          BACKOFF = 70      # wait after a rate limit
+          MAX_EVENTS = 30   # games to fetch full prices for
+          failed = False
+          last_call = 0.0
+
+          def fetch(url):
+              global last_call
+              for attempt in range(2):
+                  wait = GAP - (time.time() - last_call)
+                  if wait > 0:
+                      time.sleep(wait)
+                  r = requests.get(url, headers=H, timeout=40)
+                  last_call = time.time()
+                  limited = "19411" in r.text[:200] or "Rate limit" in r.text[:200]
+                  print("  status", r.status_code, "len", len(r.text), "limited" if limited else "")
+                  if r.status_code == 200 and not limited and len(r.text) > 500:
+                      return r.json()
+                  print("  BODY:", r.text[:200])
+                  if attempt == 0:
+                      time.sleep(BACKOFF)
+              return None
+
+          # ---------- 1) catalog ----------
+          for sport_id, mids in SPORTS.items():
+              payloads = []
+              for page in (1, 2, 3):
+                  print(sport_id, "page", page)
+                  url = ("https://www.sportybet.com/api/ng/factsCenter/pcUpcomingEvents"
+                         f"?sportId={sport_id}&marketId={mids}&pageSize=100&pageNum={page}")
+                  data = fetch(url)
+                  if data is None:
+                      break
+                  payloads.append(data)
+              if not payloads:
+                  print("NO DATA for", sport_id)
+                  failed = True
+                  continue
+              for app in APPS:
+                  try:
+                      resp = requests.post(app + "/api/v1/internal/ingest/",
+                                           json={"sport_id": sport_id, "payloads": payloads},
+                                           headers=TOKEN, timeout=90)
+                      print("ingest", app, sport_id, resp.status_code, resp.text[:120])
+                      if resp.status_code != 200:
+                          failed = True
+                  except requests.RequestException as e:
+                      print("ingest error", app, e)
+                      failed = True
+
+          # ---------- 2) real prices for corners / fouls / tackles ----------
+          # Must match MARKETS in api/services/stats_odds.py
+          KEEP = {"166", "165", "900300", "900301", "900342", "900614", "900544", "900545", "900615", "900616"}
+
+          def compact(raw):
+              d = (raw or {}).get("data", raw) or {}
+              if not d.get("eventId"):
+                  return None
+              ms = []
+              for m in d.get("markets") or []:
+                  if str(m.get("id")) in KEEP and m.get("status") == 0:
+                      outs = [[str(o.get("id")), str(o.get("desc") or ""), str(o.get("odds"))]
+                              for o in (m.get("outcomes") or []) if o.get("isActive") == 1]
+                      if outs:
+                          ms.append({"id": str(m["id"]), "spec": (m.get("specifier") or "").replace(" ", ""), "o": outs})
+              return {"id": d["eventId"], "home": d.get("homeTeamName", ""), "away": d.get("awayTeamName", ""),
+                      "start": d.get("estimateStartTime"), "markets": ms}
+
+          want = []
+          for app in APPS:
+              try:
+                  w = requests.get(app + f"/api/v1/internal/stats-wanted/?limit={MAX_EVENTS}", headers=TOKEN, timeout=120)
+                  print("wanted", app, w.status_code, w.text[:100])
+                  if w.status_code == 200:
+                      want = w.json().get("events", [])
+                      break
+              except requests.RequestException as e:
+                  print("wanted error", app, e)
+
+          events = []
+          for ev in want[:MAX_EVENTS]:
+              print("event", ev.get("eventId"), ev.get("home"), "vs", ev.get("away"))
+              data = fetch("https://www.sportybet.com/api/ng/factsCenter/event?eventId="
+                           f"{ev['eventId']}&productId=3")
+              if data is None:
+                  print("  rate limited, stopping price fetch")
+                  break
+              c = compact(data)
+              if c:
+                  events.append(c)
+
+          if events:
+              for app in APPS:
+                  try:
+                      resp = requests.post(app + "/api/v1/internal/ingest-stats/", json={"events": events},
+                                           headers=TOKEN, timeout=90)
+                      print("ingest-stats", app, resp.status_code, resp.text[:120])
+                  except requests.RequestException as e:
+                      print("ingest-stats error", app, e)
+          else:
+              print("no stats prices fetched this run")
+
+          # ---------- 3) settle ----------
+          for app in APPS:
+              try:
+                  s = requests.post(app + "/api/v1/internal/settle/", headers=TOKEN, timeout=90)
+                  print("settle", app, s.status_code, s.text[:200])
+              except requests.RequestException as e:
+                  print("settle error", app, e)
+
+          if failed:
+              raise SystemExit(1)
+          PY
