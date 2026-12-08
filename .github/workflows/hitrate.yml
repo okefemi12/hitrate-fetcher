@@ -55,32 +55,45 @@ jobs:
                       time.sleep(BACKOFF)
               return None
 
-          # ---------- 1) catalog ----------
+          # ---------- 1) catalog (every page is saved as soon as it arrives) ----------
+          MAX_PAGES = {"sr:sport:2": 2, "sr:sport:1": 8}
+
+          def n_events(d):
+              data = (d or {}).get("data", {})
+              ts = data.get("tournaments", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+              return sum(len(t.get("events", [])) for t in ts)
+
+          def post_catalog(sport_id, payloads):
+              ok = False
+              for app in APPS:
+                  try:
+                      resp = requests.post(app + "/api/v1/internal/ingest/",
+                                           json={"sport_id": sport_id, "payloads": payloads},
+                                           headers=TOKEN, timeout=90)
+                      print("ingest", app, sport_id, resp.status_code, resp.text[:100])
+                      ok = ok or resp.status_code == 200
+                  except requests.RequestException as e:
+                      print("ingest error", app, e)
+              return ok
+
           for sport_id, mids in SPORTS.items():
-              payloads = []
-              for page in (1, 2):
+              got_any = False
+              for page in range(1, MAX_PAGES[sport_id] + 1):
                   print(sport_id, "page", page)
                   url = ("https://www.sportybet.com/api/ng/factsCenter/pcUpcomingEvents"
                          f"?sportId={sport_id}&marketId={mids}&pageSize=100&pageNum={page}")
                   data = fetch(url)
                   if data is None:
                       break
-                  payloads.append(data)
-              if not payloads:
+                  n = n_events(data)
+                  print("  events on page:", n)
+                  if n == 0:
+                      break
+                  if post_catalog(sport_id, [data]):
+                      got_any = True
+              if not got_any:
                   print("NO DATA for", sport_id)
                   failed = True
-                  continue
-              for app in APPS:
-                  try:
-                      resp = requests.post(app + "/api/v1/internal/ingest/",
-                                           json={"sport_id": sport_id, "payloads": payloads},
-                                           headers=TOKEN, timeout=90)
-                      print("ingest", app, sport_id, resp.status_code, resp.text[:120])
-                      if resp.status_code != 200:
-                          failed = True
-                  except requests.RequestException as e:
-                      print("ingest error", app, e)
-                      failed = True
 
           # ---------- 2) real prices for corners / fouls / tackles ----------
           # Must match MARKETS in api/services/stats_odds.py
