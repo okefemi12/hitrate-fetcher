@@ -15,6 +15,8 @@ jobs:
         env:
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
           APPS: https://hitrate-production-d2428c5b.up.railway.app
+          RELAY_URL: ${{ secrets.RELAY_URL }}
+          RELAY_TOKEN: ${{ secrets.RELAY_TOKEN }}
         run: |
           pip install requests
           python -u - <<'PY'
@@ -32,11 +34,47 @@ jobs:
           TOKEN = {"X-Ingest-Token": os.environ["INGEST_TOKEN"]}
           GAP = 30          # seconds between SportyBet requests
           BACKOFF = 120     # wait after a rate limit
-          TRIES = 3         # attempts per request
+          TRIES = 4         # attempts per request
           MAX_EVENTS = 20   # games to fetch full prices for
           BATCH = 4         # post prices to the apps every N games
           failed = False
           last_call = 0.0
+
+          # Wait until at least one app answers (a freshly deployed Railway service can take minutes to wake).
+          def app_up(app):
+              try:
+                  return requests.get(app + "/healthz/", timeout=20).status_code == 200
+              except requests.RequestException:
+                  return False
+          for _ in range(20):
+              up = [a for a in APPS if app_up(a)]
+              if up:
+                  print("apps up:", up)
+                  break
+              print("waiting for the app to come up...")
+              time.sleep(30)
+
+          RELAY_URL = os.environ.get("RELAY_URL", "").rstrip("/")
+          RELAY_TOKEN = os.environ.get("RELAY_TOKEN", "")
+          SPORTY_BASE = "https://www.sportybet.com/api/ng/factsCenter/"
+
+          def is_limited(r):
+              return "19411" in r.text[:200] or "Rate limit" in r.text[:200]
+
+          def via_relay(url):
+              """Same request, sent from Cloudflare's network instead of this runner's shared IP."""
+              if not (RELAY_URL and RELAY_TOKEN and url.startswith(SPORTY_BASE)):
+                  return None
+              try:
+                  r = requests.get(RELAY_URL + "/sporty/" + url[len(SPORTY_BASE):],
+                                   headers={"X-Relay-Token": RELAY_TOKEN}, timeout=60)
+              except requests.RequestException as e:
+                  print("  relay error", e)
+                  return None
+              print("  relay status", r.status_code, "len", len(r.text), "limited" if is_limited(r) else "")
+              if r.status_code == 200 and not is_limited(r) and len(r.text) > 500:
+                  return r.json()
+              return None
 
           def fetch(url):
               global last_call
@@ -46,11 +84,14 @@ jobs:
                       time.sleep(wait)
                   r = requests.get(url, headers=H, timeout=60)
                   last_call = time.time()
-                  limited = "19411" in r.text[:200] or "Rate limit" in r.text[:200]
+                  limited = is_limited(r)
                   print("  status", r.status_code, "len", len(r.text), "limited" if limited else "")
                   if r.status_code == 200 and not limited and len(r.text) > 500:
                       return r.json()
                   print("  BODY:", r.text[:120])
+                  data = via_relay(url)
+                  if data is not None:
+                      return data
                   if attempt < TRIES - 1:
                       time.sleep(BACKOFF)
               return None
@@ -66,14 +107,20 @@ jobs:
           def post_catalog(sport_id, payloads):
               ok = False
               for app in APPS:
-                  try:
-                      resp = requests.post(app + "/api/v1/internal/ingest/",
-                                           json={"sport_id": sport_id, "payloads": payloads},
-                                           headers=TOKEN, timeout=90)
-                      print("ingest", app, sport_id, resp.status_code, resp.text[:100])
-                      ok = ok or resp.status_code == 200
-                  except requests.RequestException as e:
-                      print("ingest error", app, e)
+                  for attempt in range(4):
+                      try:
+                          resp = requests.post(app + "/api/v1/internal/ingest/",
+                                               json={"sport_id": sport_id, "payloads": payloads},
+                                               headers=TOKEN, timeout=90)
+                          print("ingest", app, sport_id, resp.status_code, resp.text[:100])
+                          if resp.status_code == 200:
+                              ok = True
+                              break
+                          if resp.status_code in (400, 403, 422):
+                              break          # retrying will not help
+                      except requests.RequestException as e:
+                          print("ingest error", app, e)
+                      time.sleep(30)
               return ok
 
           for sport_id, mids in SPORTS.items():
