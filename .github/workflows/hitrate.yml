@@ -14,7 +14,7 @@ jobs:
       - name: Fetch and push catalog and prices
         env:
           INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
-          APPS: https://hitrate-1.onrender.com https://hitrate-production.up.railway.app
+          APPS: https://hitrate-production-d2428c5b.up.railway.app
         run: |
           pip install requests
           python -u - <<'PY'
